@@ -1,0 +1,111 @@
+# Envoy bootstrap configuration for ELB for Envoy
+#   - mTLS: client certificates must chain to /etc/envoy/ca.crt
+#   - Wasm filters: simple (logging only) -> ocsp_check (OCSP revocation check) -> router
+#
+# Replace before use:
+#   arn:aws:acm:<region>:<account-id>:certificate/<xxxxx>
+#                          ACM certificate associated with the proxy (server certificate)
+#   ocsp.acm-pca.<region>.amazonaws.com
+#                          OCSP endpoint of your AWS Private CA (replace <region>,
+#                          or use your custom OCSP domain). Appears twice: "authority" and the cluster address.
+
+static_resources:
+  listeners:
+  - name: https_listener
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 443
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          require_client_certificate: true
+          common_tls_context:
+            tls_certificate_sds_secret_configs:
+            - name: arn:aws:acm:<region>:<account-id>:certificate/<xxxxx>
+            validation_context:
+              trusted_ca:
+                filename: /etc/envoy/ca.crt   # same file is embedded into ocsp_check.wasm
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress_http
+          # Put the verified client certificate into x-forwarded-client-cert for ocsp_check.
+          # SANITIZE_SET drops any x-forwarded-client-cert sent by the client (prevents spoofing).
+          forward_client_cert_details: SANITIZE_SET
+          set_current_client_cert_details:
+            cert: true
+          route_config:
+            name: local_route
+            virtual_hosts:
+            - name: local_service
+              domains: ["*"]
+              routes:
+              - match:
+                  prefix: "/"
+                direct_response:
+                  status: 200
+                  body:
+                    inline_string: "Your proxy is running\n"
+          http_filters:
+          # 1. simple: does nothing but log each request / response (template)
+          - name: envoy.filters.http.wasm
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+              config:
+                name: simple
+                configuration:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: "{}"
+                vm_config:
+                  runtime: envoy.wasm.runtime.v8   # ELB for Envoy supports V8 only
+                  code:
+                    local:
+                      filename: /etc/envoy/wasm/simple.wasm
+          # 2. ocsp_check: asks the OCSP responder; only "good" passes, everything else gets 403
+          - name: envoy.filters.http.wasm
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.wasm.v3.Wasm
+              config:
+                name: ocsp_check
+                # Plugin configuration (JSON) passed to the Wasm module
+                #   cluster    : cluster used for dispatch_http_call (defined below)
+                #   authority  : Host header of the OCSP request
+                #   user_agent : User-Agent of the OCSP request (some WAFs reject requests without it)
+                #   timeout_ms : OCSP request timeout
+                configuration:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: |
+                    {
+                      "cluster": "ocsp_responder",
+                      "authority": "ocsp.acm-pca.<region>.amazonaws.com",
+                      "user_agent": "envoy-ocsp-check/0.1",
+                      "timeout_ms": 2000
+                    }
+                vm_config:
+                  runtime: envoy.wasm.runtime.v8
+                  code:
+                    local:
+                      filename: /etc/envoy/wasm/ocsp_check.wasm
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+
+  clusters:
+  # OCSP responder. Plain HTTP; the response signature is verified inside the Wasm module.
+  - name: ocsp_responder
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_ONLY
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: ocsp_responder
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: ocsp.acm-pca.<region>.amazonaws.com
+                port_value: 80

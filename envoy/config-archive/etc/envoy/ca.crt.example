@@ -1,0 +1,21 @@
+This file is a placeholder. Do not use it as a certificate.
+
+Put the certificate of the CA that issues your client certificates
+(for example, your AWS Private CA root) next to this file as "ca.crt",
+in PEM format:
+
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+
+The same ca.crt is used in two places:
+  - embedded into ocsp_check.wasm at build time (to build and verify OCSP requests/responses)
+  - referenced by Envoy as validation_context.trusted_ca (/etc/envoy/ca.crt)
+
+Example with AWS Private CA:
+
+    aws acm-pca get-certificate-authority-certificate \
+      --certificate-authority-arn <CA_ARN> \
+      --query Certificate --output text > ca.crt
+
+ca.crt is ignored by git, and this .example file is not included in config-archive.zip.
